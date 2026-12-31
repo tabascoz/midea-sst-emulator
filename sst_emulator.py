@@ -2,22 +2,30 @@
 """Midea SST cloud emulator — hybrid capture/replay mode.
 
 Listens on TCP 443. For each device connection:
-  - If a captured type-1 response exists for this source IP: REPLAY it
-  - If no captured response exists: RELAY to real cloud, CAPTURE the response,
-    then replay it for all subsequent connections from that IP.
+  - If a captured session exists for this device: REPLAY it
+  - If no captured session exists: RELAY to real cloud and CAPTURE the cloud's
+    frames, then replay them for all subsequent connections from that device.
 
 This means:
-  - First phone-home per device: passthrough (captures the response)
+  - First phone-home per device: passthrough (captures the session)
   - All subsequent phone-homes: local replay (no cloud needed)
 
-After all 10 devices have been captured once, the emulator works fully offline.
+Cloud frames are replayed in the order they were captured, each one at the same
+point of the conversation. Devices reject a repeated frame (type-15) and then
+drop off the network. When the captured session runs out the connection is closed, and
+the device starts over with a new hello.
+
+After all devices have been captured once, the emulator works fully offline.
 
 Env vars:
   MIDEA_RELAY_PORT          - listen port (default 443)
   MIDEA_RELAY_UPSTREAM_HOSTS - upstream IPs for passthrough
   MIDEA_RELAY_UPSTREAM_PORT  - upstream port (default 443)
   MIDEA_FOCUS_IP            - highlight a specific dongle IP
-  MIDEA_CAPTURE_DIR         - capture/response storage directory
+  MIDEA_CAPTURE_DIR         - capture/session storage directory
+  MIDEA_DEVICE_ID           - store captures under this name instead of the source
+                              IP (one instance per device, for routers that hide
+                              the device's IP behind NAT)
 """
 import asyncio, os, time, json, logging
 
@@ -29,7 +37,9 @@ UPSTREAM_PORT = int(os.environ.get("MIDEA_RELAY_UPSTREAM_PORT", "443"))
 CAPTURE_DIR = os.environ.get("MIDEA_CAPTURE_DIR",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures"))
 FOCUS_IP = os.environ.get("MIDEA_FOCUS_IP", "")
+DEVICE_ID = os.environ.get("MIDEA_DEVICE_ID", "")
 MAGIC = b"\x83\x70"
+MAX_FRAMES = 2000  # cloud frames stored per device
 
 LOG = logging.getLogger("sst_emu")
 
@@ -57,28 +67,23 @@ def frame_type(data):
     return -1
 
 
-def get_response_path(ip):
-    return os.path.join(CAPTURE_DIR, ip, "cloud_response.bin")
+def get_session_path(dev):
+    return os.path.join(CAPTURE_DIR, dev, "cloud_session.json")
 
 
-def save_response(ip, data):
-    d = os.path.join(CAPTURE_DIR, ip)
-    os.makedirs(d, exist_ok=True)
-    path = get_response_path(ip)
-    with open(path, "wb") as f:
-        f.write(data)
-    meta_path = path + ".json"
-    with open(meta_path, "w") as f:
-        json.dump({"ip": ip, "ts": time.strftime("%Y%m%d-%H%M%S"),
-                   "len": len(data), "type": frame_type(data),
-                   "hex_first64": data[:64].hex()}, f)
-    LOG.info("SAVED response for %s: %dB type=%d", ip, len(data), frame_type(data))
+def save_session(dev, session):
+    """Store [device frames seen before it, cloud frame] pairs."""
+    path = get_session_path(dev)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump([[up, frame.hex()] for up, frame in session], f)
+    os.replace(path + ".tmp", path)
 
 
-def load_response(ip):
-    path = get_response_path(ip)
+def load_session(dev):
     try:
-        return open(path, "rb").read()
+        with open(get_session_path(dev)) as f:
+            return [(up, bytes.fromhex(frame)) for up, frame in json.load(f)]
     except Exception:
         return None
 
@@ -87,10 +92,10 @@ def list_captured():
     if not os.path.isdir(CAPTURE_DIR):
         return []
     result = []
-    for ip in sorted(os.listdir(CAPTURE_DIR)):
-        resp = get_response_path(ip)
-        if os.path.isfile(resp):
-            result.append((ip, os.path.getsize(resp)))
+    for dev in sorted(os.listdir(CAPTURE_DIR)):
+        session = load_session(dev)
+        if session:
+            result.append((dev, len(session)))
     return result
 
 
@@ -117,62 +122,43 @@ async def handle(client_reader, client_writer):
     focus = " [FOCUS]" if ip == FOCUS_IP else ""
     LOG.info("=== DEVICE CONNECTED %s:%d%s ===", ip, peer[1] if peer else 0, focus)
 
-    os.makedirs(os.path.join(CAPTURE_DIR, ip), exist_ok=True)
-    logf = open(os.path.join(CAPTURE_DIR, ip, "session.log"), "a")
+    dev = DEVICE_ID or ip
+    os.makedirs(os.path.join(CAPTURE_DIR, dev), exist_ok=True)
+    logf = open(os.path.join(CAPTURE_DIR, dev, "session.log"), "a")
 
     def log(msg):
         line = f"{time.strftime('%H:%M:%S')} {msg}"
-        LOG.info("%s %s", ip, msg)
+        LOG.info("%s %s", dev, msg)
         logf.write(line + "\n"); logf.flush()
 
     state = {"up": 0, "down": 0}
-    replay_response = load_response(ip)
+    session = load_session(dev)
 
-    if replay_response:
+    if session:
         # === REPLAY MODE ===
-        log(f"REPLAY mode: {len(replay_response)}B response")
-        hello = await read_sst_frame(client_reader, timeout=30)
-        if hello is None or (isinstance(hello, bytes) and hello.endswith(b"__RAW__")):
-            log("no valid hello — passthrough fallback")
-            replay_response = None
-        else:
-            if isinstance(hello, bytes) and hello.endswith(b"__RAW__"):
-                hello = hello[:-7]
-            log(f"hello: type={frame_type(hello)} len={len(hello)}")
-            client_writer.write(replay_response)
-            await client_writer.drain()
-            state["down"] = 1
-            log("REPLAYED response")
-
-            ack_path = os.path.join(CAPTURE_DIR, ip, "ack_template.bin")
+        log(f"REPLAY mode: {len(session)} cloud frames")
+        reason = "captured session finished"
+        while state["down"] < len(session):
+            frame = await read_sst_frame(client_reader, timeout=120.0)
+            ftype = frame_type(frame) if frame else -1
+            if ftype == -1:
+                reason = "EOF" if frame is None else "not an SST frame"
+                break
+            state["up"] += 1
+            if ftype == 15:
+                reason = "device rejected a frame (type=15)"
+                break
+            while state["down"] < len(session) and session[state["down"]][0] <= state["up"]:
+                client_writer.write(session[state["down"]][1])
+                state["down"] += 1
             try:
-                ack_template = open(ack_path, "rb").read()
-            except Exception:
-                ack_template = None
+                await client_writer.drain()
+            except Exception as e:
+                reason = f"write error: {e!r}"
+                break
+        log(f"session ended: {reason}")
 
-            while True:
-                try:
-                    frame = await read_sst_frame(client_reader, timeout=120.0)
-                except Exception as e:
-                    log(f"read error: {e!r}")
-                    break
-                if frame is None:
-                    log("EOF")
-                    break
-                if isinstance(frame, bytes) and frame.endswith(b"__RAW__"):
-                    frame = frame[:-7]
-                    ftype = -1
-                else:
-                    ftype = frame_type(frame)
-                state["up"] += 1
-                log(f"[up] #{state['up']:04d} type={ftype} len={len(frame)}")
-                if ack_template and ftype == 3:
-                    client_writer.write(ack_template)
-                    await client_writer.drain()
-
-            log("session ended")
-
-    if not replay_response:
+    else:
         # === CAPTURE MODE (passthrough) ===
         log("CAPTURE mode: relaying to cloud")
         try:
@@ -181,72 +167,55 @@ async def handle(client_reader, client_writer):
             log(f"upstream failed: {e}")
             client_writer.close(); logf.close(); return
 
-        hello = await read_sst_frame(client_reader, timeout=30)
-        if hello and not (isinstance(hello, bytes) and hello.endswith(b"__RAW__")):
-            log(f"hello: type={frame_type(hello)} len={len(hello)}")
-            up_writer.write(hello)
-            await up_writer.drain()
-        elif hello:
-            up_writer.write(hello[:-7] if isinstance(hello, bytes) else b"")
-            await up_writer.drain()
+        captured = []
+        accepted = False
 
-        # Capture cloud response
-        resp = await read_sst_frame(up_reader, timeout=20)
-        if resp and not (isinstance(resp, bytes) and resp.endswith(b"__RAW__")):
-            log(f"CLOUD RESPONSE: type={frame_type(resp)} len={len(resp)}")
-            save_response(ip, resp)
-            client_writer.write(resp)
-            await client_writer.drain()
-            state["down"] = 1
-        else:
-            log("no cloud response captured")
-
-        # Relay bidirectionally, capture ACK template
         async def relay_down():
             while True:
-                try:
-                    frame = await read_sst_frame(up_reader, timeout=60.0)
-                except Exception:
-                    break
+                frame = await read_sst_frame(up_reader, timeout=60.0)
                 if frame is None:
                     break
-                if isinstance(frame, bytes) and frame.endswith(b"__RAW__"):
+                if frame.endswith(b"__RAW__"):
                     frame = frame[:-7]
                     ftype = -1
                 else:
                     ftype = frame_type(frame)
-                state["down"] += 1
                 log(f"[down] #{state['down']:04d} type={ftype} len={len(frame)}")
-                if ftype == 3 and not os.path.exists(os.path.join(CAPTURE_DIR, ip, "ack_template.bin")):
-                    with open(os.path.join(CAPTURE_DIR, ip, "ack_template.bin"), "wb") as f:
-                        f.write(frame)
-                    LOG.info("saved ACK template %s (%dB)", ip, len(frame))
+                state["down"] += 1
+                # A session starts with the type-1 response, and is only worth
+                # keeping once the device has confirmed it with a type-2 frame
+                if (captured or ftype == 1) and len(captured) < MAX_FRAMES:
+                    captured.append((state["up"], frame))
+                    if accepted:
+                        save_session(dev, captured)
                 client_writer.write(frame)
                 await client_writer.drain()
 
         async def relay_up():
+            nonlocal accepted
             while True:
-                try:
-                    frame = await read_sst_frame(client_reader, timeout=60.0)
-                except Exception:
-                    break
+                frame = await read_sst_frame(client_reader, timeout=60.0)
                 if frame is None:
                     break
-                if isinstance(frame, bytes) and frame.endswith(b"__RAW__"):
+                if frame.endswith(b"__RAW__"):
                     frame = frame[:-7]
                     ftype = -1
                 else:
                     ftype = frame_type(frame)
-                state["up"] += 1
                 log(f"[up] #{state['up']:04d} type={ftype} len={len(frame)}")
+                state["up"] += 1
+                accepted = accepted or (ftype == 2 and bool(captured))
                 up_writer.write(frame)
                 await up_writer.drain()
 
-        await asyncio.gather(relay_up(), relay_down(), return_exceptions=True)
-        log("session ended")
-        for w in (client_writer, up_writer):
-            try: w.close()
-            except Exception: pass
+        # Either side hanging up ends the session for both
+        tasks = [asyncio.create_task(relay_up()), asyncio.create_task(relay_down())]
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        up_writer.close()
+        log(f"session ended: {len(captured) if accepted else 0} cloud frames captured")
 
     try: client_writer.close()
     except Exception: pass
@@ -263,7 +232,7 @@ async def main():
     LOG.info("listening %s:%d -> upstream %s:%d", RELAY_HOST, RELAY_PORT, UPSTREAM_HOSTS, UPSTREAM_PORT)
     LOG.info("captures: %s | focus: %s", CAPTURE_DIR, FOCUS_IP or "-")
     if captured:
-        LOG.info("captured (%d): %s", len(captured), ", ".join(f"{ip}({sz}B)" for ip,sz in captured))
+        LOG.info("captured (%d): %s", len(captured), ", ".join(f"{dev}({n} frames)" for dev, n in captured))
     else:
         LOG.info("no devices captured yet")
     server = await asyncio.start_server(handle, host=RELAY_HOST, port=RELAY_PORT,

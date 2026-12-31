@@ -1,6 +1,5 @@
-# Captured cloud responses (per device IP)
-captures/*/cloud_response.bin
-captures/*/ack_template.bin
+# Captured cloud sessions (per device)
+captures/*/*.bin
 captures/*/session.log
 captures/*/*.json
 

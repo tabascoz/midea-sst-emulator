@@ -342,3 +342,68 @@ A single captured response works for ALL subsequent hellos from that device.
 - `midea_test/sst_emulator.py` — replay emulator (pure replay mode)
 - `midea_test/captures_relay1/<DEVICE_IP>/` — captured frames from passthrough
 - `midea_test/captures_emu/<DEVICE_IP>/` — emulator session captures
+
+---
+
+## Addendum: Second Setup — In-Order Replay and :28443 Units (2026-12-30)
+
+Tests on a different home, with two units: one with a USB dongle (`module.appsmb.com:443`)
+and one with an integrated Wi-Fi board (`module-eu.msmartlife.net:28443`). The LAN side was
+watched from the router (DHCP requests) and from HA (entity availability).
+
+### Cloud Blocked, No Emulator
+
+| Unit | How it was blocked | Wi-Fi rejoin | HA entity |
+|------|--------------------|--------------|-----------|
+| Integrated board (:28443) | DNS override to 127.0.0.1 | every 190 s | unavailable ~16 s on most rejoins |
+| USB dongle (:443) | Firewall drop | every ~126 s | unavailable until unblocked (12 min) |
+
+- Every rejoin was a new DHCP request.
+- The DNS override alone had no effect on the USB dongle: it kept connecting to a cloud IP
+  without a DNS lookup. It did look the name up after rejoining Wi-Fi. A port forward (DNAT)
+  catches it either way.
+
+### Repeated Type-3 Frames Are Rejected
+
+Replaying the type-1 response works on both units, so it is nonce-independent on :28443 too.
+Answering every type-3 frame with the same captured frame (`ack_template.bin`) does not:
+
+| Unit | Session with a repeated frame | Result |
+|------|-------------------------------|--------|
+| Integrated board | closed by the unit after 16 s, every time | Wi-Fi rejoin after 190 s, as if blocked |
+| USB dongle | type-15 frame, closed after 105 s | HA entity unavailable for 105 s |
+
+So completing the login is not what keeps the unit on Wi-Fi: it also needs valid type-3
+answers. Replaying the cloud's type-3 frames in their original order is accepted.
+
+### In-Order Replay Results
+
+Both units blocked from the internet, each with a ~12 min capture (30 cloud frames):
+
+| | Integrated board (:28443) | USB dongle (:443) |
+|---|---------------------------|-------------------|
+| Session length | 12 min 17 s, the whole capture | 3 min, then 10+ min |
+| End of capture | connection closed, new hello after 0.2 s | connection closed, new hello after 0.15 s |
+| Wi-Fi rejoins | none (lease renewals only) | none (lease renewals only) |
+| HA entity | available the whole time | available the whole time |
+
+### Overnight Results, 7 Units
+
+Six units with an integrated board and the USB dongle, all blocked from the internet, each
+with a capture of about an hour (114-133 cloud frames), for 12 hours of replay:
+
+| | Integrated boards (6 units) | USB dongle |
+|---|-----------------------------|------------|
+| Session length (median) | 13-26 min | 10 min |
+| Wi-Fi rejoins | none | 1 |
+| HA entity unavailable | never | once, for 16 s |
+
+- The dongle's single dropout is not new: it had about 3 of them per day, mostly ~16 s long,
+  while it was still connected to the real cloud.
+- Units usually hang up before the capture runs out, then log in again at once and stay
+  available. So a capture of an hour does not give longer sessions than one of 12 minutes.
+  The likely cause is status messages the unit sends at other moments than during the
+  capture, which shifts the answers after them.
+- One unit sent three such messages right after the login while it was being captured. In
+  replay it hung up and logged in again every minute, without dropping off Wi-Fi. Capturing
+  it again fixed that.
